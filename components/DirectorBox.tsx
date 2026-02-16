@@ -1,5 +1,5 @@
 
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useEffect, useState, useRef, useMemo } from 'react';
 import { getDirectorComment } from '../services/geminiService';
 import { GameState } from '../types';
 
@@ -13,8 +13,15 @@ const DirectorBox: React.FC<DirectorBoxProps> = ({ gameState, trigger }) => {
   const [loading, setLoading] = useState(false);
   const isFirstRender = useRef(true);
 
+  // Decoupled trigger state using memo to ensure we only update when relevant game data changes
+  const memoizedState = useMemo(() => ({
+    score: gameState.score,
+    rows: gameState.rows,
+    level: gameState.level,
+    gameOver: gameState.gameOver
+  }), [gameState.score, gameState.rows, gameState.level, gameState.gameOver]);
+
   useEffect(() => {
-    // Avoid double-call on mounting if possible
     if (isFirstRender.current) {
       isFirstRender.current = false;
       return;
@@ -22,13 +29,13 @@ const DirectorBox: React.FC<DirectorBoxProps> = ({ gameState, trigger }) => {
 
     const fetchComment = async () => {
       setLoading(true);
-      const msg = await getDirectorComment(gameState);
+      const msg = await getDirectorComment(memoizedState);
       setComment(msg);
       setLoading(false);
     };
     
     fetchComment();
-  }, [trigger, gameState.gameOver]);
+  }, [memoizedState]);
 
   return (
     <div 
@@ -37,11 +44,10 @@ const DirectorBox: React.FC<DirectorBoxProps> = ({ gameState, trigger }) => {
       aria-labelledby="director-label"
     >
       <div className="flex items-center gap-3 mb-4">
-        <div className="w-8 h-8 rounded-lg bg-emerald-500 flex items-center justify-center font-black text-slate-900 text-xs shadow-lg shadow-emerald-500/20">DIR</div>
+        <div className="w-8 h-8 rounded-lg bg-emerald-500 flex items-center justify-center font-black text-slate-900 text-xs">DIR</div>
         <h3 id="director-label" className="font-bold text-emerald-400 uppercase tracking-widest text-xs">Director's Feedback</h3>
       </div>
       
-      {/* aria-live region for screen readers to announce sassy director comments */}
       <div 
         aria-live="polite" 
         className={`text-slate-200 italic leading-relaxed text-sm transition-opacity duration-300 ${loading ? 'opacity-40' : 'opacity-100'}`}
