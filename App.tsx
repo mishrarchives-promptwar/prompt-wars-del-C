@@ -1,5 +1,5 @@
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { usePlayer } from './hooks/usePlayer';
 import { useStage, createEmptyStage } from './hooks/useStage';
 import { driveService } from './services/googleDrive';
@@ -7,8 +7,12 @@ import { useGoogleAuth } from './hooks/useGoogleAuth';
 import { GameStats } from './types';
 import Board from './components/Board';
 import DirectorBox from './components/DirectorBox';
+import { AccessibilityProvider, useAccessibility } from './components/AccessibilityProvider';
 
-const App: React.FC = () => {
+const BricksGame: React.FC = () => {
+  const { announce } = useAccessibility();
+  const gameContainerRef = useRef<HTMLDivElement>(null);
+
   // --- AUTH & USER STATE ---
   const { 
     token, 
@@ -17,11 +21,13 @@ const App: React.FC = () => {
     requestDriveAccess, 
     error: authError, 
     isLoading: authLoading, 
-    isAvailable: authAvailable,
-    needsDrivePermission
+    needsDrivePermission 
   } = useGoogleAuth();
   
-  const [stats, setStats] = useState<GameStats>({ lastScore: 0, highScore: 0, totalLines: 0, gamesPlayed: 0 });
+  const [stats, setStats] = useState<GameStats>(() => {
+    const saved = localStorage.getItem('bricks_local_stats');
+    return saved ? JSON.parse(saved) : { lastScore: 0, highScore: 0, totalLines: 0, gamesPlayed: 0 };
+  });
   const [statsFileId, setStatsFileId] = useState<string | null>(null);
 
   // --- GAME STATE ---
@@ -35,49 +41,41 @@ const App: React.FC = () => {
   const { player, updatePlayerPos, resetPlayer, playerRotate, checkCollision } = usePlayer();
   const { stage, setStage, rowsCleared } = useStage(player, resetPlayer);
 
-  // --- DRIVE PERSISTENCE ---
+  // --- PERSISTENCE ---
   useEffect(() => {
     if (token) {
-      const sync = async () => {
-        try {
-          const fileId = await driveService.findStatsFile(token);
-          setStatsFileId(fileId);
-          if (fileId) {
-            const loadedStats = await driveService.downloadStats(token, fileId);
-            setStats(loadedStats);
-          }
-        } catch (e) {
-          console.error("Drive Sync Error:", e);
+      driveService.findStatsFile(token).then(fileId => {
+        setStatsFileId(fileId);
+        if (fileId) {
+          driveService.downloadStats(token, fileId).then(setStats).catch(console.error);
         }
-      };
-      sync();
+      }).catch(console.error);
     }
   }, [token]);
 
-  const saveToDrive = async (finalScore: number, finalRows: number) => {
-    const newStats: GameStats = {
+  const saveStats = async (finalScore: number, finalRows: number) => {
+    const newStats = {
       lastScore: finalScore,
       highScore: Math.max(stats.highScore, finalScore),
       totalLines: stats.totalLines + finalRows,
       gamesPlayed: stats.gamesPlayed + 1,
     };
     setStats(newStats);
+    
+    // Always save locally
+    localStorage.setItem('bricks_local_stats', JSON.stringify(newStats));
 
-    if (!token) return;
-    try {
-      await driveService.uploadStats(token, newStats, statsFileId);
-    } catch (e) {
-      console.error("Failed to save stats to Drive", e);
+    // Save to cloud if possible
+    if (token) {
+      try {
+        await driveService.uploadStats(token, newStats, statsFileId);
+      } catch (e) {
+        console.error("Drive upload failed", e);
+      }
     }
   };
 
-  // --- GAME LOGIC ---
-  const movePlayer = (dir: number) => {
-    if (!checkCollision(player, stage, { x: dir, y: 0 })) {
-      updatePlayerPos({ x: dir, y: 0, collided: false });
-    }
-  };
-
+  // --- GAME ACTIONS ---
   const startGame = () => {
     setStage(createEmptyStage());
     setDropTime(1000);
@@ -86,12 +84,15 @@ const App: React.FC = () => {
     setRows(0);
     setLevel(1);
     setGameOver(false);
+    announce("Game started. Level 1. Focus on the board.");
+    gameContainerRef.current?.focus();
   };
 
-  const drop = () => {
+  const drop = useCallback(() => {
     if (rows > level * 10) {
       setLevel(prev => prev + 1);
       setDropTime(1000 / (level + 1) + 200);
+      announce(`Level up! You are now level ${level + 1}`);
     }
 
     if (!checkCollision(player, stage, { x: 0, y: 1 })) {
@@ -100,30 +101,30 @@ const App: React.FC = () => {
       if (player.pos.y < 1) {
         setGameOver(true);
         setDropTime(null);
-        saveToDrive(score, rows);
+        saveStats(score, rows);
         setDirectorTrigger(prev => prev + 1);
+        announce(`Game Over! Final score ${score}.`, 'assertive');
       }
       updatePlayerPos({ x: 0, y: 0, collided: true });
     }
-  };
-
-  const handleKeyUp = ({ keyCode }: { keyCode: number }) => {
-    if (!gameOver && keyCode === 40) {
-      setDropTime(1000 / (level + 1) + 200);
-    }
-  };
+  }, [player, stage, rows, level, score, checkCollision, updatePlayerPos, announce, stats.highScore]);
 
   const move = (e: React.KeyboardEvent) => {
-    if (!gameOver) {
-      if (e.keyCode === 37) movePlayer(-1);
-      else if (e.keyCode === 39) movePlayer(1);
-      else if (e.keyCode === 40) { setDropTime(null); drop(); }
-      else if (e.keyCode === 38) playerRotate(stage, 1);
-      else if (e.keyCode === 32) {
+    if (gameOver) return;
+    const actions: Record<number, () => void> = {
+      37: () => !checkCollision(player, stage, { x: -1, y: 0 }) && updatePlayerPos({ x: -1, y: 0, collided: false }),
+      39: () => !checkCollision(player, stage, { x: 1, y: 0 }) && updatePlayerPos({ x: 1, y: 0, collided: false }),
+      40: () => drop(),
+      38: () => playerRotate(stage, 1),
+      32: () => {
         let h = 0;
         while (!checkCollision(player, stage, { x: 0, y: h + 1 })) h++;
         updatePlayerPos({ x: 0, y: h, collided: true });
       }
+    };
+    if (actions[e.keyCode]) {
+      e.preventDefault();
+      actions[e.keyCode]();
     }
   };
 
@@ -132,150 +133,157 @@ const App: React.FC = () => {
       setScore(prev => prev + (rowsCleared * 100 * level));
       setRows(prev => prev + rowsCleared);
       setDirectorTrigger(prev => prev + 1);
+      announce(`${rowsCleared} lines cleared!`);
     }
-  }, [rowsCleared, level]);
+  }, [rowsCleared, level, announce]);
 
   useEffect(() => {
     const interval = setInterval(() => {
       if (dropTime !== null && !gameOver) drop();
     }, dropTime || 100000);
     return () => clearInterval(interval);
-  }, [dropTime, gameOver, player, stage]);
+  }, [dropTime, gameOver, drop]);
 
   return (
-    <div 
-      className="min-h-screen bg-slate-950 flex items-center justify-center p-4 focus:outline-none select-none"
-      onKeyDown={move}
-      onKeyUp={handleKeyUp}
-      tabIndex={0}
-    >
-      <div className="max-w-6xl w-full flex flex-col md:flex-row gap-12 items-start justify-center">
-        
-        {/* Left Side: Stats & User */}
-        <div className="w-full md:w-72 space-y-6">
-          <div className="bg-slate-900 p-6 rounded-xl border border-slate-800 shadow-xl">
-            {user ? (
-              <div className="space-y-4">
-                <div className="flex items-center gap-4">
-                  <img src={user.picture} alt={user.name} className="w-12 h-12 rounded-full border-2 border-emerald-500" />
-                  <div className="overflow-hidden">
-                    <h2 className="font-bold text-slate-100 truncate">{user.name}</h2>
-                    <p className={`text-[10px] uppercase tracking-tighter font-bold ${token ? 'text-emerald-500' : 'text-amber-500'}`}>
-                      {token ? 'Cloud Connected' : 'Identity Only'}
-                    </p>
-                  </div>
-                </div>
-                
-                {needsDrivePermission && !token && (
-                  <button 
-                    onClick={requestDriveAccess}
-                    disabled={authLoading}
-                    className="w-full py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-lg transition-colors flex items-center justify-center gap-2"
-                  >
-                    {authLoading ? 'Authorizing...' : 'Enable Cloud Sync'}
-                  </button>
-                )}
-              </div>
-            ) : (
-              <button 
-                onClick={login}
-                disabled={authLoading}
-                className={`w-full py-3 rounded-lg transition-all flex flex-col items-center justify-center gap-1 border shadow-sm ${
-                  authAvailable 
-                    ? "bg-white text-slate-900 font-bold border-transparent hover:bg-slate-100 active:scale-[0.98]" 
-                    : "bg-slate-800 text-slate-400 border-slate-700 hover:bg-slate-700 hover:border-slate-600 active:scale-[0.98]"
-                } disabled:opacity-50`}
-              >
-                {authAvailable ? (
-                  <div className="flex items-center justify-center gap-2">
-                    <img src="https://www.google.com/favicon.ico" className="w-4 h-4" alt="G" />
-                    <span>{authLoading ? 'Connecting...' : 'Login with Google'}</span>
-                  </div>
-                ) : (
-                  <>
-                    <p className="text-xs text-slate-300 font-bold uppercase">Guest Mode</p>
-                    <p className="text-[10px] text-slate-500 italic">Click to try Login</p>
-                  </>
-                )}
-              </button>
-            )}
+    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans">
+      <a href="#main-content" className="sr-only focus:not-sr-only focus:absolute focus:z-50 focus:bg-white focus:text-slate-900 focus:p-4 focus:rounded">
+        Skip to main content
+      </a>
 
+      <header className="p-6 border-b border-slate-900 flex justify-between items-center bg-slate-950/50 backdrop-blur-md sticky top-0 z-40">
+        <h1 className="text-2xl font-black italic tracking-tighter">AI BRICKS <span className="text-emerald-500 font-normal not-italic text-sm ml-2 opacity-60">DIRECTOR'S CUT</span></h1>
+        
+        <nav aria-label="User menu" className="flex items-center gap-4">
+          {user ? (
+            <div className="flex items-center gap-3">
+              <div className="text-right hidden sm:block">
+                <p className="text-xs font-bold leading-none">{user.name}</p>
+                <p className={`text-[10px] font-bold ${token ? 'text-emerald-500' : 'text-amber-500'}`}>
+                  {token ? 'Cloud Connected' : 'Local Mode'}
+                </p>
+              </div>
+              <img src={user.picture} alt="" className={`w-8 h-8 rounded-full ring-2 ${token ? 'ring-emerald-500' : 'ring-amber-500'}`} />
+            </div>
+          ) : (
+            <button 
+              onClick={login}
+              disabled={authLoading}
+              className="px-4 py-2 bg-white text-slate-950 text-xs font-bold rounded-lg hover:bg-slate-200 transition-all flex items-center gap-2 disabled:opacity-50"
+            >
+              <img src="https://www.google.com/favicon.ico" className="w-3 h-3" alt="" />
+              {authLoading ? 'INITIALIZING...' : 'SIGN IN'}
+            </button>
+          )}
+        </nav>
+      </header>
+
+      <main id="main-content" className="flex-1 flex flex-col md:flex-row p-6 gap-8 max-w-7xl mx-auto w-full items-start">
+        
+        <section aria-labelledby="stats-heading" className="w-full md:w-64 space-y-6">
+          <h2 id="stats-heading" className="sr-only">Game Statistics</h2>
+          <div className="bg-slate-900/50 border border-slate-800 p-6 rounded-2xl relative overflow-hidden">
             {authError && (
-              <div className="mt-4 p-2 bg-red-500/10 border border-red-500/50 rounded text-[10px] text-red-400 font-mono">
+              <div className="mb-4 p-2 bg-amber-500/10 border border-amber-500/30 rounded text-[10px] text-amber-400 font-mono">
                 {authError}
               </div>
             )}
-
-            <div className="space-y-4 mt-6">
-              <div className="flex justify-between items-center text-sm">
-                <span className="text-slate-400">High Score</span>
-                <span className="text-emerald-400 font-mono text-lg">{stats.highScore}</span>
+            
+            <div className="space-y-6">
+              <div>
+                <p className="text-[10px] text-slate-500 uppercase tracking-widest font-bold mb-1">High Score</p>
+                <p className="text-2xl font-mono text-emerald-400">{stats.highScore}</p>
               </div>
-              <div className="flex justify-between items-center text-sm">
-                <span className="text-slate-400">Total Lines</span>
-                <span className="text-slate-200 font-mono">{stats.totalLines}</span>
-              </div>
-              <div className="flex justify-between items-center text-sm">
-                <span className="text-slate-400">Games Played</span>
-                <span className="text-slate-200 font-mono">{stats.gamesPlayed}</span>
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <p className="text-[10px] text-slate-500 uppercase tracking-widest font-bold">Score</p>
+                  <p className="text-xl font-mono text-slate-200">{score}</p>
+                </div>
+                <div>
+                  <p className="text-[10px] text-slate-500 uppercase tracking-widest font-bold">Level</p>
+                  <p className="text-xl font-mono text-slate-200">{level}</p>
+                </div>
               </div>
             </div>
+            
+            {needsDrivePermission && !token && (
+              <button 
+                onClick={requestDriveAccess}
+                disabled={authLoading}
+                className="mt-6 w-full py-2 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 text-[10px] font-black rounded-lg transition-colors uppercase disabled:opacity-50"
+              >
+                {authLoading ? 'Authorizing...' : 'Sync to Cloud'}
+              </button>
+            )}
+            
+            {!user && (
+              <p className="mt-4 text-[9px] text-slate-500 leading-tight">
+                * Cloud sync is currently disabled. Log in to save progress to Google Drive.
+              </p>
+            )}
           </div>
+        </section>
 
-          <div className="grid grid-cols-1 gap-4">
-            <div className="bg-slate-900/50 p-4 rounded-lg border border-slate-800">
-              <p className="text-xs text-slate-500 uppercase tracking-widest mb-1">Score</p>
-              <p className="text-3xl font-mono text-emerald-500">{score}</p>
-            </div>
-            <div className="bg-slate-900/50 p-4 rounded-lg border border-slate-800">
-              <p className="text-xs text-slate-500 uppercase tracking-widest mb-1">Level</p>
-              <p className="text-3xl font-mono text-blue-500">{level}</p>
-            </div>
-          </div>
-        </div>
-
-        {/* Center: Game Board */}
-        <div className="relative group">
-          <Board stage={stage} />
-          {(!dropTime || gameOver) && (
-            <div className="absolute inset-0 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center z-10 rounded">
-              <div className="text-center p-8 bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl max-w-[280px]">
-                <h1 className="text-4xl font-black text-white mb-2 italic tracking-tighter">AI BRICKS</h1>
-                <p className="text-slate-400 text-[10px] mb-8 uppercase tracking-[0.2em]">Director's Cut</p>
-                {gameOver && (
-                   <div className="mb-8">
-                     <p className="text-red-500 font-bold text-xl uppercase mb-2">Cut!</p>
-                     <p className="text-slate-300">Final Score: <span className="text-white font-mono">{score}</span></p>
-                   </div>
-                )}
-                <button 
-                  onClick={startGame}
-                  className="w-full py-4 bg-emerald-600 hover:bg-emerald-500 text-white font-black rounded-full transition-all hover:scale-105 active:scale-95 shadow-lg shadow-emerald-500/20"
-                >
-                  {gameOver ? 'TAKE TWO' : 'ACTION!'}
-                </button>
-                {!user && authAvailable && <p className="mt-4 text-[10px] text-slate-500">Recognizing browser account...</p>}
+        <section aria-label="Game Board" className="flex-1 flex justify-center perspective-[1000px]">
+          <div 
+            ref={gameContainerRef}
+            onKeyDown={move}
+            tabIndex={0}
+            className="relative outline-none focus:ring-4 focus:ring-emerald-500/20 rounded-lg"
+          >
+            <Board stage={stage} />
+            {(!dropTime || gameOver) && (
+              <div className="absolute inset-0 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center z-10 rounded-lg text-center">
+                <div className="p-8">
+                  {gameOver ? (
+                    <div className="mb-6">
+                      <h3 className="text-4xl font-black text-white mb-1">CUT!</h3>
+                      <p className="text-slate-400 text-sm italic">That was... something.</p>
+                    </div>
+                  ) : (
+                    <h3 className="text-2xl font-black text-white mb-6 uppercase tracking-tighter">Ready for Action?</h3>
+                  )}
+                  <button 
+                    onClick={startGame}
+                    className="px-10 py-4 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black rounded-full shadow-lg shadow-emerald-500/20 transition-all hover:scale-105"
+                  >
+                    {gameOver ? 'RETAKE' : 'ACTION!'}
+                  </button>
+                  {!user && (
+                    <button 
+                      onClick={login}
+                      className="block mt-6 mx-auto text-[10px] text-slate-500 hover:text-slate-300 transition-colors uppercase tracking-widest border-b border-transparent hover:border-slate-300"
+                    >
+                      Or play as Guest
+                    </button>
+                  )}
+                </div>
               </div>
-            </div>
-          )}
-        </div>
+            )}
+          </div>
+        </section>
 
-        {/* Right Side: Director Box */}
-        <div className="w-full md:w-auto">
+        <aside className="w-full md:w-72 space-y-6">
           <DirectorBox gameState={{ score, rows, level, gameOver }} trigger={directorTrigger} />
           
-          <div className="mt-12 text-slate-500 text-[10px] uppercase tracking-widest space-y-4">
-             <p className="font-bold text-slate-400">Controls</p>
-             <div className="space-y-1">
-               <div className="flex justify-between"><span>ARROWS</span><span>Move & Spin</span></div>
-               <div className="flex justify-between"><span>SPACE</span><span>Hard Drop</span></div>
-             </div>
+          <div className="bg-slate-900/30 p-4 rounded-xl border border-slate-800 text-[10px] text-slate-500">
+            <h3 className="font-bold text-slate-400 mb-2 uppercase tracking-widest">Keyboard Shortcuts</h3>
+            <ul className="space-y-1">
+              <li className="flex justify-between"><span>Left/Right</span><span>Move</span></li>
+              <li className="flex justify-between"><span>Up</span><span>Rotate</span></li>
+              <li className="flex justify-between"><span>Down</span><span>Soft Drop</span></li>
+              <li className="flex justify-between"><span>Space</span><span>Hard Drop</span></li>
+            </ul>
           </div>
-        </div>
-
-      </div>
+        </aside>
+      </main>
     </div>
   );
 };
+
+const App: React.FC = () => (
+  <AccessibilityProvider>
+    <BricksGame />
+  </AccessibilityProvider>
+);
 
 export default App;

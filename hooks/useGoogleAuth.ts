@@ -15,7 +15,8 @@ interface GoogleAuthHook {
 
 /**
  * useGoogleAuth
- * Re-imagined hook using both Google Identity (One Tap) and OAuth2 (Drive Access).
+ * Refactored to handle missing environment variables gracefully.
+ * If GOOGLE_CLIENT_ID is missing, it provides a "Guest Mode" experience.
  */
 export const useGoogleAuth = (): GoogleAuthHook => {
   const [token, setToken] = useState<string | null>(null);
@@ -26,19 +27,24 @@ export const useGoogleAuth = (): GoogleAuthHook => {
   const [needsDrivePermission, setNeedsDrivePermission] = useState(false);
   
   const tokenClientRef = useRef<any>(null);
+  const initializedRef = useRef(false);
 
+  // Robust Client ID detection
   const CLIENT_ID = process.env.GOOGLE_CLIENT_ID || 
                     (process.env as any).VITE_GOOGLE_CLIENT_ID || 
-                    (import.meta as any).env?.VITE_GOOGLE_CLIENT_ID;
+                    (import.meta as any).env?.VITE_GOOGLE_CLIENT_ID ||
+                    (window as any).VITE_GOOGLE_CLIENT_ID;
 
-  // Simple JWT decoder for the ID Token
   const parseJwt = (token: string) => {
     try {
       const base64Url = token.split('.')[1];
       const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
-      const jsonPayload = decodeURIComponent(atob(base64).split('').map(function(c) {
-        return '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2);
-      }).join(''));
+      const jsonPayload = decodeURIComponent(
+        atob(base64)
+          .split('')
+          .map(c => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2))
+          .join('')
+      );
       return JSON.parse(jsonPayload);
     } catch (e) {
       return null;
@@ -53,9 +59,57 @@ export const useGoogleAuth = (): GoogleAuthHook => {
         email: payload.email,
         picture: payload.picture
       });
-      setNeedsDrivePermission(true); // Now we have identity, but need Drive access
+      setNeedsDrivePermission(true);
     }
   };
+
+  const initGis = useCallback(() => {
+    if (initializedRef.current || !CLIENT_ID) return;
+
+    const google = (window as any).google;
+    if (!google || !google.accounts) return;
+
+    try {
+      google.accounts.id.initialize({
+        client_id: CLIENT_ID,
+        callback: handleCredentialResponse,
+        auto_select: true,
+      });
+
+      google.accounts.id.prompt();
+
+      tokenClientRef.current = google.accounts.oauth2.initTokenClient({
+        client_id: CLIENT_ID,
+        scope: "https://www.googleapis.com/auth/drive.file",
+        callback: (tokenResponse: any) => {
+          setIsLoading(false);
+          if (tokenResponse.error) {
+            setError(`Auth Error: ${tokenResponse.error_description || tokenResponse.error}`);
+            return;
+          }
+          setToken(tokenResponse.access_token);
+          setNeedsDrivePermission(false);
+          
+          if (!user) {
+            fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+              headers: { Authorization: `Bearer ${tokenResponse.access_token}` }
+            })
+            .then(res => res.json())
+            .then(data => setUser({ 
+              name: data.name, 
+              email: data.email, 
+              picture: data.picture 
+            }))
+            .catch(() => {});
+          }
+        },
+      });
+
+      initializedRef.current = true;
+    } catch (err) {
+      console.error("GIS Init failed:", err);
+    }
+  }, [CLIENT_ID, user]);
 
   useEffect(() => {
     if (!CLIENT_ID) {
@@ -63,76 +117,55 @@ export const useGoogleAuth = (): GoogleAuthHook => {
       return;
     }
 
-    const initGis = () => {
-      /* global google */
-      // @ts-ignore
-      if (typeof google === 'undefined' || !google.accounts) return;
-
-      // 1. Initialize Google Identity (One Tap / Button)
-      // @ts-ignore
-      google.accounts.id.initialize({
-        client_id: CLIENT_ID,
-        callback: handleCredentialResponse,
-        auto_select: true, // Uses browser details automatically if possible
-      });
-
-      // Show One Tap prompt
-      // @ts-ignore
-      google.accounts.id.prompt();
-
-      // 2. Initialize OAuth2 Token Client for Drive
-      // @ts-ignore
-      tokenClientRef.current = google.accounts.oauth2.initTokenClient({
-        client_id: CLIENT_ID,
-        scope: "https://www.googleapis.com/auth/drive.file",
-        callback: (tokenResponse: any) => {
-          setIsLoading(false);
-          if (tokenResponse.error) {
-            setError(tokenResponse.error_description || tokenResponse.error);
-            return;
-          }
-          setToken(tokenResponse.access_token);
-          setNeedsDrivePermission(false);
-          
-          // If we don't have user info yet (rare if One Tap worked), fetch it
-          if (!user) {
-            fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-              headers: { Authorization: `Bearer ${tokenResponse.access_token}` }
-            })
-            .then(res => res.json())
-            .then(data => setUser({ name: data.name, email: data.email, picture: data.picture }));
-          }
-        },
-      });
-    };
-
     const interval = setInterval(() => {
-      // @ts-ignore
-      if (typeof google !== 'undefined' && google.accounts) {
+      const google = (window as any).google;
+      if (google && google.accounts && google.accounts.id) {
         clearInterval(interval);
         initGis();
       }
-    }, 100);
+    }, 200);
 
     return () => clearInterval(interval);
-  }, [CLIENT_ID]);
+  }, [CLIENT_ID, initGis]);
 
   const login = useCallback(() => {
-    // This triggers the full OAuth2 flow (Identity + Scopes)
-    if (tokenClientRef.current) {
+    if (CLIENT_ID && tokenClientRef.current) {
+      setError(null);
       setIsLoading(true);
       tokenClientRef.current.requestAccessToken({ prompt: 'select_account' });
-    } else if (!isAvailable) {
-      setError("Cloud services unavailable (Missing Client ID).");
+    } else {
+      // GUEST FALLBACK: If no Client ID, we simply create a local session
+      setIsLoading(true);
+      setTimeout(() => {
+        setUser({
+          name: "Guest Director",
+          email: "guest@local",
+          picture: "https://api.dicebear.com/7.x/bottts/svg?seed=Guest"
+        });
+        setIsLoading(false);
+        setError(null);
+        // We don't set a token, so the app knows we are in Local Mode
+      }, 500);
     }
-  }, [isAvailable]);
+  }, [CLIENT_ID, initGis]);
 
   const requestDriveAccess = useCallback(() => {
-    if (tokenClientRef.current) {
+    if (CLIENT_ID && tokenClientRef.current) {
       setIsLoading(true);
-      tokenClientRef.current.requestAccessToken({ prompt: '' }); // Don't force re-login if already authed
+      tokenClientRef.current.requestAccessToken({ prompt: '' });
+    } else {
+      setError("Cloud Sync requires a valid Google Client ID configuration.");
     }
-  }, []);
+  }, [CLIENT_ID]);
 
-  return { token, user, login, requestDriveAccess, error, isLoading, isAvailable, needsDrivePermission };
+  return { 
+    token, 
+    user, 
+    login, 
+    requestDriveAccess, 
+    error, 
+    isLoading, 
+    isAvailable: true, // Always available as we have Guest Fallback now
+    needsDrivePermission: !!CLIENT_ID && needsDrivePermission 
+  };
 };
